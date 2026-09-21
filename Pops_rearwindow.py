@@ -1,4 +1,29 @@
 #!/usr/bin/env python3
+"""ME7.5 Pops & Bangs with dynamic switch inputs (v1.6).
+
+Existing profile/menu/CLI choices remain available. Activation menu:
+  1 / always: apply the existing profile directly, as before.
+  2 / rear:   B_sksc from the matching .ecu.
+  3 / cruise: S_fgrhs, the MAIN cruise switch, not active speed regulation.
+
+Examples:
+  python Pops_rearwindow.py input.bin --ecu input.ecu -p low -a cruise
+  python Pops_rearwindow.py input.bin --ecu input.ecu -p low -a rear
+
+All selected inputs are level-sensitive: bit clear -> original maps,
+bit set -> existing Pops profile in copied maps. There is no toggle counter.
+Rear/cruise signal addresses and masks are read from the matching .ecu.
+
+Map/axis references and supported Bosch lookup instruction sequences are
+validated from the BIN. Unsupported/ambiguous variants abort. This is not
+a universal patcher for every ME7.5 ROM. Programmatic regression used the
+supplied 06A906032DR SW0002 ROM and a focused C166 instruction model;
+actual CAN inputs, scheduler timing and physical ECU operation are untested.
+Existing checksum handling remains: me7sum.exe if available, otherwise the
+output is explicitly marked CHECKSUM REQUIRED.
+
+Instruction reference: https://www.keil.com/dd/docs/datashts/infineon/c166ism.pdf
+"""
 from __future__ import annotations
 import argparse, re, sys, io, contextlib, subprocess, shutil
 from dataclasses import dataclass
@@ -6,7 +31,7 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 APP_NAME = "ME7.5 1.8T Pops & Bangs Switch"
-APP_VERSION = "1.4-rear-window-selector-fixed"
+APP_VERSION = "1.6-rear-cruise"
 EXPECTED_SIZE = 1024 * 1024
 ALIGNMENT = 0x10
 PREFERRED_CAL_START = 0xC0000
@@ -43,7 +68,7 @@ def section(title):
     print("\n" + c(line, CYAN))
 
 def banner(mode=None):
-    title = "ME7.5 1.8T  •  POPS & BANGS  •  REAR WINDOW ACTIVATION"
+    title = "ME7.5 1.8T  •  POPS & BANGS  •  SWITCH ACTIVATION"
     inner = TERM_WIDTH - 2
     print()
     print("╔" + "═" * inner + "╗")
@@ -74,6 +99,14 @@ PROFILES = {
     "medium": Profile("MEDIUM", 223, 170, 200, 255),
     "high": Profile("HIGH", 216, 170, 255, 255),
 }
+ACTIVATIONS = {
+    "always": "ALWAYS ACTIVE",
+    "rear": "REAR WINDOW HEATER",
+    "cruise": "CRUISE MAIN SWITCH",
+}
+# Symbol names describe the input; addresses and masks come ONLY from .ecu.
+TRIGGER_NAMES = {"rear": ("b_sksc",), "cruise": ("s_fgrhs",)}
+TRIGGER_ALIASES = {"rear": (), "cruise": ("mainswitchcruisecontrol",)}
 KFNWEGM_PATTERN_1 = bytes([128] * 30 + [26])
 KFNWEGM_PATTERN_2 = bytes([
     128,128,126,125,124,123,145,141,
@@ -102,57 +135,21 @@ MAP_SIZES = {
     "KFTVSAKAT": 4*8,     # 32
 }
 
-# Definition-derived XDF metadata for the supplied K04 layout.
-# The P&B copy reuses these ORIGINAL axes; axes are never copied.
-K04_LAYOUT_KEY=(0x174C4,0x199C0,0x199E8,0x19A10)
-AXIS_PROFILES = {
-    K04_LAYOUT_KEY: {
-        "KFZWMN": {
-            # Verified against the earlier MapSwitch/TunerPro XDF:
-            # X = relative load, 12 points @ 0x174B8, 0.75 %
-            # Y = engine speed, 16 points @ 0x174A8, 40 rpm
-            "x":(0x174B8,12,"%",0.75,0.0),
-            "y":(0x174A8,16,"rpm",40.0,0.0),
-            "z":("deg KW",0.75,0.0,True),
-            "rows":16,"cols":12,
-        },
-        "KFNWEGM": {
-            # Verified CSV/MapSwitch presentation:
-            # X = operating-condition index, 5 points
-            # Y = coolant temperature, 8 points
-            "x":(0x10060,5,"-",1.0,0.0),
-            "y":(0x182C0,8,"deg C",0.75,-48.0),
-            "z":("rpm",40.0,0.0,False),
-            "rows":8,"cols":5,
-        },
-        "KFTVSA": {
-            # X = engine speed, 8 points
-            # Y = coolant temperature, 5 points
-            "x":(0x18238,8,"rpm",40.0,0.0),
-            "y":(0x182C0,5,"deg C",0.75,-48.0),
-            "z":("s",0.01,0.0,False),
-            "rows":5,"cols":8,
-        },
-        "KFTVSAKAT": {
-            # X = catalyst temperature, 4 points
-            # Y = engine speed, 8 points
-            "x":(0x182B6,4,"deg C",5.0,-50.0),
-            "y":(0x18238,8,"rpm",40.0,0.0),
-            "z":("ms",40.0,0.0,False),
-            "rows":8,"cols":4,
-        },
-    }
-}
-
 @dataclass
 class EcuEntry:
     name:str
     address:int
     size:int
     mask:int
+    alias:str = ""
+    description:str = ""
+    ambiguous:bool = False
 
 def parse_ecu(path:Path)->dict[str,EcuEntry]:
-    txt=path.read_text(encoding="latin-1")
+    try:
+        txt=path.read_text(encoding="latin-1")
+    except OSError as exc:
+        raise PBError(f"Cannot read .ecu: {exc}") from exc
     out={}
     for raw in txt.splitlines():
         s=raw.strip()
@@ -164,6 +161,8 @@ def parse_ecu(path:Path)->dict[str,EcuEntry]:
         line=re.sub(r"\{([^}]*)\}", repl, raw)
         cols=[x.strip() for x in line.replace("\t","").split(",")]
         if len(cols)<5: continue
+        for i,comment in enumerate(comments):
+            cols=[x.replace(f"#C{i}",comment) if x==f"#C{i}" else x for x in cols]
         try:
             name=cols[0].lower()
             addr=int(cols[2],16)
@@ -171,7 +170,13 @@ def parse_ecu(path:Path)->dict[str,EcuEntry]:
             mask=int(cols[4],16)
         except Exception:
             continue
-        out[name]=EcuEntry(name,addr,size,mask)
+        entry=EcuEntry(name,addr,size,mask,cols[1],cols[10] if len(cols)>10 else "")
+        previous=out.get(name)
+        if previous and (previous.ambiguous or (previous.address,previous.size,previous.mask)!=(addr,size,mask)):
+            entry.ambiguous=True
+        out[name]=entry
+    if not out:
+        raise PBError("The .ecu file contains no measurement definitions")
     return out
 
 
@@ -223,8 +228,10 @@ def resolve_ecu(bin_path:Path, explicit:Path|None)->Path:
         q=explicit.expanduser().resolve()
         if not q.is_file(): raise PBError(f".ecu not found: {q}")
         return q
-    candidates=[bin_path.with_suffix(".ecu")]
-    candidates += list(bin_path.parent.glob("*.ecu"))
+    exact=bin_path.with_suffix(".ecu")
+    if exact.is_file():
+        return exact.resolve()
+    candidates=list(bin_path.parent.glob("*.ecu"))
     uniq=[]
     for q in candidates:
         q=q.resolve()
@@ -235,16 +242,27 @@ def resolve_ecu(bin_path:Path, explicit:Path|None)->Path:
 def resolve_trigger(entries, activation):
     if activation == "always":
         return None
-    if activation != "rear":
+    if activation not in TRIGGER_NAMES:
         raise PBError(f"Unsupported activation mode: {activation}")
+    matches=[entries[n] for n in TRIGGER_NAMES[activation] if n in entries]
+    matches += [e for e in entries.values() if e.alias.casefold() in TRIGGER_ALIASES[activation]]
+    for entry in matches:
+        _validate_trigger(entry)
+    unique={(e.address,e.size,e.mask):e for e in matches}
+    if len(unique)>1:
+        raise PBError(f"{ACTIVATIONS[activation]}: conflicting signal definitions in .ecu")
+    if unique:
+        entry=next(iter(unique.values()))
+        _validate_trigger(entry)
+        return entry
+    raise PBError(f"{ACTIVATIONS[activation]}: required .ecu symbol {TRIGGER_NAMES[activation][0]} not found")
 
-    name = "b_sksc"
-    if name in entries and entries[name].mask:
-        return entries[name]
-
-    raise PBError(
-        "Rear Window Heater activation variable b_sksc was not found in .ecu"
-    )
+def _validate_ecu_identity(binary:bytes, path:Path):
+    ident=parse_ecu_identification(path)
+    for key in ("HWNumber","SWNumber","PartNumber"):
+        value=ident.get(key,"").strip()
+        if not value or value.encode("ascii",errors="replace") not in binary:
+            raise PBError(f".ecu does not match BIN: missing or different {key}")
 
 def find_last(data:bytes, pat:bytes):
     last=None; count=0; start=0
@@ -254,20 +272,49 @@ def find_last(data:bytes, pat:bytes):
         last=p; count+=1; start=p+1
 
 def detect_kfzwmn(data:bytes):
-    selected=None; count=0
-    for i in range(max(0,len(data)-193)):
-        if data[i]==16 and data[i+1]==12 and 10<data[i+2]<30 and data[i+193]>128:
-            selected=i+30; count+=1
-    return selected,count
+    candidates=[]
+    for match in re.finditer(rb'\x10\x0C[\x0B-\x1D]',data):
+        raw=match.start();address=raw+30
+        if address+192>len(data) or data[raw+193]<=128:
+            continue
+        try:
+            _locate_kfzwmn_hook(data,address)
+            _pops_axis_payload(data,raw+2,16)
+            _pops_axis_payload(data,raw+18,12)
+        except PBError:
+            continue
+        candidates.append(address)
+    if len(candidates)>1:
+        raise PBError('KFZWMN: multiple calibration/lookup candidates')
+    return (candidates[0] if candidates else None),len(candidates)
 
 def detect_maps(data:bytes):
     kf,kfc=detect_kfzwmn(data)
-    kfn,c1=find_last(data,KFNWEGM_PATTERN_1); alg=1
-    if kfn is None:
-        kfn,c2=find_last(data,KFNWEGM_PATTERN_2); alg=2
-    if kf is None: raise PBError("KFZWMN not found")
-    if kfn is None: raise PBError("KFNWEGM not found")
-    return {"KFZWMN":kf,"KFNWEGM":kfn,"KFTVSA":kfn+40,"KFTVSAKAT":kfn+80}, kfc, alg
+    if kf is None:
+        raise PBError('KFZWMN: no calibration with a supported executable lookup')
+    candidates={}
+    for alg,pattern in enumerate((KFNWEGM_PATTERN_1,KFNWEGM_PATTERN_2),1):
+        pos=0
+        while True:
+            pos=data.find(pattern,pos)
+            if pos<0:
+                break
+            start=pos+len(pattern);pos+=1
+            if start+112>len(data):
+                continue
+            try:
+                for name,delta in (('KFNWEGM',0),('KFTVSA',40),('KFTVSAKAT',80)):
+                    _locate_lookup_call(data,start+delta,name)
+            except PBError:
+                continue
+            candidates[start]=alg
+    if len(candidates)!=1:
+        raise PBError(f'Pops maps: expected 1 complete calibration/lookup group, got {len(candidates)}')
+    kfn,alg=next(iter(candidates.items()))
+    maps={'KFZWMN':kf,'KFNWEGM':kfn,'KFTVSA':kfn+40,'KFTVSAKAT':kfn+80}
+    # Validate axes before any copy or profile write, including Always Active.
+    _locate_xdf_metadata(data,maps)
+    return maps,kfc,alg
 
 def align_up(v,a=ALIGNMENT): return (v+a-1)&~(a-1)
 def find_ff_hole(data:bytes|bytearray,size:int,start:int,end=None,alignment=ALIGNMENT):
@@ -287,30 +334,38 @@ def find_ff_hole(data:bytes|bytearray,size:int,start:int,end=None,alignment=ALIG
     return None
 
 def build_bank(data:bytearray, maps:dict[str,int]):
-    """Copy only Z-data. Keep the entire P&B bank in KFZWMN's 64 KiB segment.
-
-    KFZWMN's stock code carries a 16-bit near pointer, so its switched Z copy
-    must remain in the same 0x10000..0x1FFFF logical segment. The other three
-    maps can still use this bank because their wrappers replace R12/R13 DPP.
-    """
+    """Keep near Z and its complete copy inside the original 16 KiB page."""
+    metadata=_locate_xdf_metadata(bytes(data),maps)
     total=sum(MAP_SIZES.values())
-    seg_start = maps["KFZWMN"] & ~0xFFFF
-    seg_end = min(len(data), seg_start + 0x10000)
-    base=find_ff_hole(data,total,seg_start,seg_end,alignment=ALIGNMENT)
-    if base is None:
-        raise PBError(
-            f"No {total}-byte FF hole in KFZWMN 64 KiB segment "
-            f"0x{seg_start:06X}..0x{seg_end-1:06X}"
-        )
-    dest={}; cur=base
-    for name in ("KFZWMN","KFNWEGM","KFTVSA","KFTVSAKAT"):
+    page=maps['KFZWMN'] & ~0x3FFF
+    protected=[]
+    for name,source in maps.items():
         size=MAP_SIZES[name]
-        src=maps[name]
-        dest[name]=cur
-        data[cur:cur+size]=data[src:src+size]
-        if bytes(data[cur:cur+size]) != bytes(data[src:src+size]):
-            raise PBError(f"Copy verification failed: {name}")
-        cur += size
+        if not 0<=source<source+size<=len(data):
+            raise PBError(f'{name}: source range outside the BIN')
+        protected.append((source,source+size))
+        for axis in ('x','y'):
+            address,count,*_=metadata[name][axis]
+            protected.append((address-2,address+count))
+    pos=page;base=None
+    while pos+total<=page+0x4000:
+        found=find_ff_hole(data,total,pos,page+0x4000,alignment=ALIGNMENT)
+        if found is None:
+            break
+        overlaps=[b for a,b in protected if found<b and a<found+total]
+        if not overlaps:
+            base=found;break
+        pos=align_up(max(overlaps))
+    if base is None:
+        raise PBError(f'No {total}-byte unreserved FF hole in KFZWMN DPP page 0x{page:06X}..0x{page+0x3FFF:06X}')
+    dest={};cur=base
+    payloads={n:bytes(data[a:a+MAP_SIZES[n]]) for n,a in maps.items()}
+    for name in ('KFZWMN','KFNWEGM','KFTVSA','KFTVSAKAT'):
+        dest[name]=cur;src=payloads[name]
+        data[cur:cur+len(src)]=src
+        if bytes(data[cur:cur+len(src)])!=src:
+            raise PBError(f'{name}: copy verification failed')
+        cur+=len(src)
     return dest,base,total
 
 def patch_maps(data:bytearray, p:Profile, addr:dict[str,int]):
@@ -342,13 +397,13 @@ def _le16(v:int)->bytes:
     return bytes((v & 0xFF, (v >> 8) & 0xFF))
 
 def _bitoff(address:int)->int:
-    rel=address-0xFD00
-    if rel < 0 or rel % 2:
-        raise PBError(f"Trigger 0x{address:06X} is not in the C167 FDxx bit window")
-    q=rel//2
-    if not 0 <= q <= 0xFF:
-        raise PBError(f"Trigger bit address outside C167 bit window: 0x{address:06X}")
-    return q
+    if address & 1:
+        raise PBError(f"Unaligned C167 bit WORD: 0x{address:06X}")
+    if 0xFD00<=address<=0xFDFE:
+        return (address-0xFD00)//2
+    if 0xFF00<=address<=0xFFDE:
+        return 0x80+(address-0xFF00)//2
+    raise PBError(f"Address is not a C167 bit WORD: 0x{address:06X}")
 
 def _single_bit(mask:int)->int:
     if mask <= 0 or (mask & (mask-1)):
@@ -359,6 +414,8 @@ def _single_bit(mask:int)->int:
     return bit
 
 def _calls_operand(code_cave:int)->bytes:
+    if code_cave & 1 or not 0<=code_cave<EXPECTED_SIZE:
+        raise PBError(f"Invalid CALLS destination: 0x{code_cave:X}")
     a=code_cave+0x800000
     h=f"{a:06x}"
     return bytes.fromhex(h[0:2]+h[4:6]+h[2:4])
@@ -385,17 +442,58 @@ class _C167Builder:
         if not 0 <= bit <= 15: raise PBError(f"Invalid trigger bit {bit}")
         pos=len(self.b)
         self.emit(0x8A if is_set else 0x9A,_bitoff(address),0x00,(bit<<4)&0xF0)
-        self.fix.append((pos,label))
+        self.fix.append((pos,label,4))
+    def jmpr(self,cc,label):
+        pos=len(self.b)
+        self.emit((cc<<4)|0x0D,0)
+        self.fix.append((pos,label,2))
     def finish(self):
-        for pos,label in self.fix:
+        for pos,label,length in self.fix:
             if label not in self.labels: raise PBError(f"Missing runtime label: {label}")
-            delta=self.labels[label]-(pos+4)
+            delta=self.labels[label]-(pos+length)
             if delta % 2: raise PBError(f"Unaligned C167 branch to {label}")
             words=delta//2
             if not -128 <= words <= 127:
                 raise PBError(f"C167 branch to {label} out of range")
-            self.b[pos+2]=words & 0xFF
+            self.b[pos+(2 if length==4 else 1)]=words & 0xFF
         return bytes(self.b)
+
+def _validate_trigger(trigger:EcuEntry):
+    if trigger.ambiguous:
+        raise PBError(f"{trigger.name}: conflicting .ecu definitions for the selected input")
+    bit=_single_bit(trigger.mask)
+    if trigger.size not in (1,2) or bit>=8*trigger.size:
+        raise PBError(f"{trigger.name}: mask does not fit BYTE/WORD size")
+    if trigger.size==2 and trigger.address & 1:
+        raise PBError(f"{trigger.name}: WORD input must be aligned")
+    end=trigger.address+trigger.size
+    # Input flags must be data RAM, not a guessed SFR/flash address.
+    if not (0xF600<=trigger.address<end<=0xFE00 or
+            0x380000<=trigger.address<end<=0x390000):
+        raise PBError(f"{trigger.name}: unsupported input RAM 0x{trigger.address:06X}")
+    return bit
+
+def _emit_trigger_test(a:_C167Builder, trigger:EcuEntry, on_label:str):
+    """Branch on the current level, preserving all registers and PSW.
+
+    FDxx flags use JB directly. Other BYTE/WORD RAM flags use one explicit
+    page-qualified read; no assumptions about the caller's DPP registers.
+    """
+    bit=_validate_trigger(trigger)
+    if 0xFD00<=trigger.address<trigger.address+trigger.size<=0xFE00:
+        a.jbit(True,trigger.address & ~1,bit+8*(trigger.address & 1),on_label)
+        return
+    a.emit(0xEC,0x88,0xEC,R4)  # PUSH PSW; PUSH R4
+    a.emit(0xD7,0x40,_le16(trigger.address>>14))  # EXTP page,#1
+    a.emit(0xC2 if trigger.size==1 else 0xF2,R4,_le16(trigger.address & 0x3FFF))
+    a.emit(0x66,R4,_le16(trigger.mask))  # AND R4,#mask
+    a.jmpr(3,"trigger_set")
+    a.emit(0xFC,R4,0xFC,0x88)  # POP R4; POP PSW
+    a.jmpr(0,"trigger_clear")
+    a.label("trigger_set")
+    a.emit(0xFC,R4,0xFC,0x88)
+    a.jmpr(0,on_label)
+    a.label("trigger_clear")
 
 def _emit_mov_imm(a:_C167Builder,reg:int,val:int):
     a.emit(0xE6,reg,_le16(val))
@@ -410,15 +508,19 @@ def _pad16(code:bytes)->bytes:
     return code + b"\xFF"*((16-len(code)%16)%16)
 
 def _logical_near(addr:int)->int:
-    return (addr + 0x800000) & 0xFFFF
+    # Supported Audi DPP0/DPP1 calibration windows. Do not truncate a far
+    # address to a seemingly valid near pointer (DPP2 is RAM on this layout).
+    if not 0x10000<=addr<0x18000:
+        raise PBError(f'Unsupported Audi near flash address 0x{addr:06X}')
+    return addr-0x10000
 
 def _build_kfzwmn_wrapper(trigger:EcuEntry, ori:int, pb:int)->bytes:
     # Stock instruction at the hook is MOV R4,#logical_Z. Wrapper reproduces it.
-    if (ori & ~0xFFFF) != (pb & ~0xFFFF):
-        raise PBError("KFZWMN P&B copy must be in the same 64 KiB segment as ORI")
-    bit=_single_bit(trigger.mask)
+    page=ori & ~0x3FFF
+    if any((address & ~0x3FFF)!=page for address in (ori+191,pb,pb+191)):
+        raise PBError("KFZWMN P&B copy must fit in the original 16 KiB DPP page")
     a=_C167Builder()
-    a.jbit(True,trigger.address,bit,"pb")
+    _emit_trigger_test(a,trigger,"pb")
     _emit_mov_imm(a,R4,_logical_near(ori))
     _emit_rets(a)
     a.label("pb")
@@ -432,9 +534,8 @@ def _build_lookup_wrapper(trigger:EcuEntry, pb:int, stock_call:bytes)->bytes:
     # ON  -> replace only R12/R13 with the copied P&B Z pointer, leaving all
     #        other live interpolation inputs untouched, then execute the SAME
     #        Bosch lookup CALLS.
-    bit=_single_bit(trigger.mask)
     a=_C167Builder()
-    a.jbit(True,trigger.address,bit,"pb")
+    _emit_trigger_test(a,trigger,"pb")
     _emit_call_raw(a,stock_call)
     _emit_rets(a)
     a.label("pb")
@@ -446,90 +547,53 @@ def _build_lookup_wrapper(trigger:EcuEntry, pb:int, stock_call:bytes)->bytes:
     return _pad16(a.finish())
 
 def _locate_kfzwmn_hook(binary:bytes,z:int):
-    header=z-30; y=z-28; x=z-12
-    sig=(
-        b"\xE6\xF4"+_le16(_logical_near(z))+
-        b"\x88\x40"+
-        b"\xC2\xFC"+_le16(_logical_near(header))+
-        b"\xE6\xFD"+_le16(_logical_near(y))+
-        b"\xC2\xFE"+_le16(_logical_near(header+1))+
-        b"\xE6\xFF"+_le16(_logical_near(x))
-    )
-    hits=[]; p=0
-    while True:
-        q=binary.find(sig,p)
-        if q<0: break
-        # Require the following stock CALLS + ADD instruction shape.
-        if q+len(sig)+6 <= len(binary) and binary[q+len(sig)]==0xDA:
-            hits.append(q)
-        p=q+1
+    if not 30<=z<z+192<=len(binary) or binary[z-30:z-28]!=b'\x10\x0C':
+        raise PBError('KFZWMN: invalid map/header range or dimensions')
+    logical=_logical_near(z)
+    _logical_near(z-30);_logical_near(z+191)
+    expected=(b'\xE6\xF4'+_le16(logical)+b'\x88\x40'+
+              b'\xC2\xFC'+_le16(logical-30)+b'\xE6\xFD'+_le16(logical-28)+
+              b'\xC2\xFE'+_le16(logical-29)+b'\xE6\xFF'+_le16(logical-12))
+    rx=re.compile(re.escape(expected)+rb'\xDA[\x00\x80-\x8F]..\x08\x06',re.S)
+    hits=[]
+    for match in rx.finditer(binary):
+        if match.start()&1:
+            continue
+        cp=match.start()+len(expected)
+        _stock_call_target(binary,cp)
+        hits.append(match.start())
     if len(hits)!=1:
-        raise PBError(f"KFZWMN: expected 1 structural access site, found {len(hits)}")
-    hook=hits[0]
-    original=bytes(binary[hook:hook+4])
-    expected=b"\xE6\xF4"+_le16(_logical_near(z))
-    if original!=expected:
-        raise PBError(f"KFZWMN hook validation failed at 0x{hook:06X}")
-    return hook,original
+        raise PBError(f'KFZWMN: expected 1 complete lookup setup, found {len(hits)}')
+    return hits[0],binary[hits[0]:hits[0]+4]
 
 def _locate_lookup_call(binary:bytes,z:int,name:str):
-    """Locate the Bosch lookup call that actually belongs to Z at *z*.
-
-    Do not accept merely "MOV R12,<offset> ... first CALLS nearby".  The
-    switched selector relies on the same R12/R13 pointer contract as the
-    working MultiMap LDR selectors, therefore both halves of the flash
-    pointer must match the detected map before the CALLS is considered valid.
-    """
-    _,dpp,op=_flash_operand(z)
-    mov_r12=b"\xE6\xFC"+_le16(op)
-    mov_r13=b"\xE6\xFD"+_le16(dpp)
-
-    valid=[]
-    p=0
-    while True:
-        ref=binary.find(mov_r12,p)
-        if ref < 0:
-            break
-        p=ref+1
-
-        # The normal Bosch setup prepares R12/R13 and additional live lookup
-        # inputs before CALLS. Keep the window deliberately short so another
-        # unrelated lookup cannot be captured.
-        end=min(len(binary),ref+36)
-        r13=binary.find(mov_r13,ref+4,end)
-        if r13 < 0:
+    """Require the complete far BYTE lookup, stride pointer and stack cleanup."""
+    _,page,operand=_flash_operand(z)
+    setup=b'\xE6\xFC'+_le16(operand)+b'\xE6\xFD'+_le16(page)
+    rx=re.compile(re.escape(setup)+rb'\xE6\xFE..\xE6\xFF..\xDA[\x80-\x8F]..\x08\x04',re.S)
+    signature=bytes.fromhex(
+        'd4 a0 00 00 d4 b0 02 00 dc 4f a9 4e c0 4e f0 1a c0 31 1b 1e '
+        'f2 f1 0e fe 00 c1 f0 1b c0 31 00 c1 dc 4d a9 4c c0 42 5c 8b '
+        '7c 1b 2d 0a dc 4d f4 6c 01 00 c0 63 20 32 5c 13 0b 3b f2 f3 '
+        '0c fe 00 23 f0 42 5c 8a 7c 1a 2d 15 00 ce dc 4d 99 4c c0 42 '
+        '78 b0 2d 09 dc 4d a9 6c c0 63 20 32 5c 13 0b 3b f2 f3 0c fe '
+        '00 23 20 24 5c 12 0b 2a f2 f2 0c fe 00 42 db 00')
+    hits=[]
+    for match in rx.finditer(binary):
+        if match.start()&1:
             continue
-
-        cp=binary.find(b"\xDA",r13+4,end)
-        if cp < 0 or cp+4 > len(binary):
-            continue
-
-        stock=bytes(binary[cp:cp+4])
-        # CALLS is four bytes on C167.  Reject obviously malformed candidates.
-        if stock[0] != 0xDA:
-            continue
-        valid.append((ref,cp,stock))
-
-    # De-duplicate candidates in case overlapping scans found the same CALLS.
-    uniq=[]
-    seen=set()
-    for item in valid:
-        if item[1] not in seen:
-            uniq.append(item)
-            seen.add(item[1])
-
-    if len(uniq)!=1:
-        details=", ".join(f"0x{x[1]:06X}" for x in uniq) or "none"
-        raise PBError(
-            f"{name}: expected exactly 1 R12/R13 validated lookup site, "
-            f"found {len(uniq)} ({details})"
-        )
-    return uniq[0]
+        pos=match.start();cp=pos+16;target=_stock_call_target(binary,cp)
+        if binary[target:target+len(signature)]!=signature:
+            raise PBError(f'{name}: unsupported unsigned BYTE interpolator')
+        hits.append((pos,cp,binary[cp:cp+4]))
+    if len(hits)!=1:
+        raise PBError(f'{name}: expected 1 complete lookup setup, found {len(hits)}')
+    return hits[0]
 
 def _find_code_cave(data:bytes|bytearray,size:int):
-    # Prefer known unused upper flash code/calibration area, but verify FF.
-    for start,end in ((0xB0000,0xC0000),(0xA0000,0xB0000),(0xC0000,0x100000)):
-        p=find_ff_hole(data,size,start,end,alignment=16)
+    # Each wrapper must fit within one 64 KiB instruction segment.
+    for start in (0xB0000,0xA0000,0xC0000,0xD0000,0xE0000,0xF0000):
+        p=find_ff_hole(data,size,start,start+0x10000,alignment=16)
         if p is not None:
             return p
     raise PBError(f"No FF code cave large enough for {size} bytes")
@@ -548,6 +612,14 @@ def install_runtime_selector(data:bytearray,maps:dict[str,int],copy:dict[str,int
 
     total=sum(len(wrappers[n]) for n in ("KFZWMN","KFNWEGM","KFTVSA","KFTVSAKAT"))
     cave=_find_code_cave(data,total)
+    expected_hooks=[(kf_hook,kf_orig)]+[(cp,stock) for _,cp,stock in sites.values()]
+    positions=sorted(p for p,_ in expected_hooks)
+    if any(b<a+4 for a,b in zip(positions,positions[1:])):
+        raise PBError("Runtime hooks overlap")
+    if any(bytes(data[p:p+4])!=raw for p,raw in expected_hooks):
+        raise PBError("Stock hook bytes changed before writing")
+    if any(v!=0xFF for v in data[cave:cave+total]):
+        raise PBError("Runtime code cave changed before writing")
     caves={}; cur=cave
     for n in ("KFZWMN","KFNWEGM","KFTVSA","KFTVSAKAT"):
         code=wrappers[n]
@@ -660,15 +732,9 @@ def _xdf_table(root, *, uid:int, title:str, desc:str, zaddr:int, meta:dict, cate
     return t
 
 
-def generate_xdf(output:Path,maps:dict[str,int],copy:dict[str,int]|None):
+def generate_xdf(output:Path,maps:dict[str,int],copy:dict[str,int]|None, *, binary:bytes):
     """Generate a complete TunerPro XDF 1.80 paired with the actual BIN layout."""
-    key=(maps["KFZWMN"],maps["KFNWEGM"],maps["KFTVSA"],maps["KFTVSAKAT"])
-    if key not in AXIS_PROFILES:
-        raise PBError(
-            "No embedded XDF axis profile for detected map layout: " +
-            ", ".join(f"0x{x:06X}" for x in key)
-        )
-    meta=AXIS_PROFILES[key]
+    meta=_locate_xdf_metadata(binary,maps)
 
     root=ET.Element("XDFFORMAT",{"version":"1.80"})
     hdr=ET.SubElement(root,"XDFHEADER")
@@ -745,13 +811,13 @@ def _run_me7sum(raw_bin:Path):
     tool=_find_me7sum(raw_bin)
     if tool is None:
         return None, "me7sum.exe not found"
-    wine=shutil.which("wine")
-    if not wine:
+    wine=None if sys.platform=="win32" else shutil.which("wine")
+    if sys.platform!="win32" and not wine:
         return None, "wine not found"
     csok=raw_bin.with_name(raw_bin.stem+"_CSOK.bin")
     if csok.exists():
         csok.unlink()
-    cmd=[wine,str(tool),raw_bin.name,csok.name]
+    cmd=([wine] if wine else [])+[str(tool),raw_bin.name,csok.name]
     proc=subprocess.run(
         cmd,cwd=str(raw_bin.parent),
         stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
@@ -788,23 +854,107 @@ def choose_activation():
     print()
     print("  [1] Always Active")
     print("  [2] Rear Window Heater")
+    print("  [3] Cruise Main Switch ON/OFF")
     print()
     while True:
         choice = input("Choice: ").strip()
-        a = {"1":"always", "2":"rear"}.get(choice)
+        a = {"1":"always", "2":"rear", "3":"cruise"}.get(choice)
         if a:
-            label = {"always":"ALWAYS ACTIVE", "rear":"REAR WINDOW HEATER"}[a]
+            label = ACTIVATIONS[a]
             print()
             ok(f"Activation selected: {label}")
             return a
         err("Invalid activation selection")
+
+def _stock_call_target(binary:bytes,cp:int)->int:
+    if cp&1 or not 0<=cp<cp+4<=len(binary) or binary[cp]!=0xDA:
+        raise PBError('Invalid aligned CALLS instruction')
+    segment=binary[cp+1]
+    if segment not in (0,*range(0x80,0x90)):
+        raise PBError('Unsupported stock CALLS segment')
+    # Segment 0 is the ROM mirror used by the stock near interpolation code.
+    target=((segment&15)<<16)|int.from_bytes(binary[cp+2:cp+4],'little')
+    if target&1 or target>=len(binary):
+        raise PBError('Stock CALLS target is outside the BIN or unaligned')
+    return target
+
+def _locate_xdf_metadata(binary:bytes,maps:dict[str,int]):
+    """Resolve axes through the executable lookup; no DR map/axis addresses."""
+    z=maps['KFZWMN']
+    _locate_kfzwmn_hook(binary,z)
+    metadata={'KFZWMN':{
+        'x':(_pops_axis_payload(binary,z-12,12),12,'%',0.75,0.0),
+        'y':(_pops_axis_payload(binary,z-28,16),16,'rpm',40.0,0.0),
+        'z':('deg KW',0.75,0.0,True),'rows':16,'cols':12}}
+    for name,cols,rows,xunit,xf,xo,yunit,yf,yo,zunit,zf in (
+        ('KFNWEGM',8,5,'gear',1.0,0.0,'deg C',0.75,-48.0,'rpm',40.0),
+        ('KFTVSA',8,5,'rpm',40.0,0.0,'deg C',0.75,-48.0,'s',0.01),
+        ('KFTVSAKAT',4,8,'deg C',5.0,-50.0,'rpm',40.0,0.0,'ms',40.0)):
+        setup,_,_=_locate_lookup_call(binary,maps[name],name)
+        op=int.from_bytes(binary[setup+10:setup+12],'little')
+        page=int.from_bytes(binary[setup+14:setup+16],'little')
+        header=(page<<14)+(op&0x3FFF)-0x800000
+        if not 0<=header<header+cols+1<=len(binary) or binary[header]!=cols:
+            raise PBError(f'{name}: column header disagrees with map dimensions')
+        x=_pops_axis_payload(binary,header+1,cols)
+        y=_pops_row_axis(binary,setup,rows)
+        metadata[name]={'x':(x,cols,xunit,xf,xo),'y':(y,rows,yunit,yf,yo),
+                        'z':(zunit,zf,0.0,False),'rows':rows,'cols':cols}
+    return metadata
+
+def _pops_axis_payload(binary: bytes, address: int, count: int):
+    if not 0<=address<address+count<=len(binary):
+        raise PBError('Pops axis is outside the BIN')
+    values=list(binary[address:address+count])
+    if len(set(values))<2 or any(a>b for a,b in zip(values,values[1:])):
+        raise PBError('Pops axis is not an increasing BYTE axis')
+    return address
+
+def _pops_row_axis(binary: bytes, setup: int, count: int):
+    """Follow the last pushed packed input to its page-qualified axis producer.
+
+    The unsigned far lookup takes Y and X from [R0]/[R0+2]. R14/R15
+    hold the column-count pointer, not the packed interpolation inputs.
+    """
+    load=binary[setup-6:setup]
+    if (len(load)!=6 or load[0]!=0xF2 or load[1]<0xF0 or
+            load[4:]!=bytes((0x88,(load[1]&15)<<4))):
+        raise PBError('Pops lookup: unsupported software-stack input setup')
+    prefix=binary[setup-10:setup-6]
+    word=int.from_bytes(load[2:4],'little')
+    if prefix[:2]==b'\xD7\x40':
+        page=int.from_bytes(prefix[2:],'little')
+    else:
+        page=(0x204,0x205,0xE0,3)[word>>14]
+    ram=(page<<14)+(word&0x3FFF)
+    # Exact instruction families, including the complete result store.
+    rx=re.compile(
+        rb'\xE6\xFC(?P<axis>..)\xE6\xFD(?P<page>..)'
+        rb'(?:\xD7\x40..)?\xC2\xFE..'
+        rb'(?:\xD7\x40..\xF2\xFF..)?\xDA...'
+        rb'\xD7\x40(?P<ram_page>..)\xF6\xF4(?P<result>..)',re.S)
+    axes=set()
+    for match in rx.finditer(binary):
+        if match.start()&1:
+            continue
+        store=(int.from_bytes(match['ram_page'],'little')<<14)+(int.from_bytes(match['result'],'little')&0x3FFF)
+        if store!=ram:
+            continue
+        header=(int.from_bytes(match['page'],'little')<<14)+(int.from_bytes(match['axis'],'little')&0x3FFF)-0x800000
+        if not 0<=header<header+count+1<=len(binary) or binary[header]!=count:
+            raise PBError('Pops axis producer disagrees with the table geometry')
+        axes.add(_pops_axis_payload(binary,header+1,count))
+    if len(axes)!=1:
+        raise PBError(f'Pops row axis: expected one resolved axis, got {len(axes)}')
+    return axes.pop()
 
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("input",type=Path)
     ap.add_argument("--ecu",type=Path)
     ap.add_argument("-p","--profile",choices=PROFILES)
-    ap.add_argument("-a","--activation",choices=("always","rear"))
+    ap.add_argument("-a","--activation",choices=tuple(ACTIVATIONS),
+                    help="always, rear heater or cruise main ON/OFF")
     ap.add_argument("--debug", action="store_true")
     ap.add_argument("--dev-bank-only", action="store_true")
     args=ap.parse_args()
@@ -839,9 +989,9 @@ def main():
         ok(f"Profile selected: {profile.name}")
 
     activation=args.activation or choose_activation()
-    if activation not in ("always", "rear"):
+    if activation not in ACTIVATIONS:
         raise PBError(f"Unsupported activation mode: {activation}")
-    act_short={"always":"ALWAYS ACTIVE","rear":"REAR WINDOW HEATER"}[activation]
+    act_short=ACTIVATIONS[activation]
     if args.activation:
         ok(f"Activation selected: {act_short}")
 
@@ -861,6 +1011,7 @@ def main():
     entries=None
     if activation!="always":
         ecu_path=resolve_ecu(inp,args.ecu)
+        _validate_ecu_identity(original,ecu_path)
         entries=parse_ecu(ecu_path)
         trigger=resolve_trigger(entries,activation)
 
@@ -881,7 +1032,7 @@ def main():
         print(f"       End            : 0x{base+available-1:06X}")
         print(f"       Available      : {available} bytes")
         print()
-        ok("Area verified as unused.")
+        ok("FF area found; detected source maps and axes excluded.")
 
         section("MAP BANK CREATION")
         for n in ("KFZWMN","KFNWEGM","KFTVSA","KFTVSAKAT"):
@@ -933,13 +1084,13 @@ def main():
         print("              │")
         print("              └──> POPS & BANGS ACTIVE")
     else:
-        can_source="Clima1"
+        can_source=("Clima1" if trigger.name=="b_sksc" else "Resolved .ecu input")
         print(f"Activation      : {act_short}")
         print(f"Variable        : {trigger.name}")
         print(f"RAM address     : 0x{trigger.address:06X}")
         print(f"Data size       : {trigger.size*8}-bit")
         print(f"Bit mask        : 0x{trigger.mask:04X}")
-        print(f"CAN source      : {can_source}")
+        print(f"Signal source   : {can_source}")
         print()
         print("Runtime condition:")
         print()
@@ -951,11 +1102,8 @@ def main():
         print("              │")
         print("              └──> POPS & BANGS MAP BANK")
 
-    # Generate XDF silently: it is an output artifact, not a normal console section.
-    suffix=f"POPS_{profile.name}_{'REAR' if activation=='rear' else 'ALWAYS'}"
+    suffix=f"POPS_{profile.name}_{activation.upper()}"
     out=inp.with_name(f"{inp.stem}_{suffix}.bin")
-    xdf_base=out
-    xdf=generate_xdf(xdf_base,maps,copy)
 
     section("RUNTIME SELECTOR")
     runtime_ready = (activation=="always")
@@ -1006,8 +1154,8 @@ def main():
         print()
         print("                  POPS & BANGS / " + profile.name)
     else:
-        off_label="REAR WINDOW HEATER OFF"
-        on_label ="REAR WINDOW HEATER ON"
+        off_label=f"{act_short} OFF"
+        on_label =f"{act_short} ON"
         print(off_label)
         print("        │")
         for i,n in enumerate(("KFZWMN","KFNWEGM","KFTVSA","KFTVSAKAT")):
@@ -1034,7 +1182,11 @@ def main():
     ok("No dashboard indication installed.")
 
     # Write the fully patched runtime BIN before checksum correction.
+    # All runtime validation precedes output creation.
+    xdf=generate_xdf(out,maps,copy,binary=original)
     out.write_bytes(data)
+    if len(data)!=EXPECTED_SIZE or out.read_bytes()!=bytes(data):
+        raise PBError("Output BIN verification failed")
 
     section("CHECKSUM")
     ok("Running checksum correction...")
