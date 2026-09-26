@@ -273,7 +273,7 @@ Support for additional ME7.5 variants is continuously being expanded.
 
 # 👨‍💻 Author
 
-**Czarny**
+**LDRNX**
 
 Bosch ME7.5 reverse engineering, calibration tools and experimental runtime patches.
 
