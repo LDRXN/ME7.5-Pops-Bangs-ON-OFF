@@ -724,50 +724,48 @@ Third-party tools remain subject to their respective licensing and distribution 
 Bosch ME7.5 reverse engineering, calibration tools and experimental runtime patches.
 
 ---
-
 # ⭐ Support
 
 If you find the project useful, consider giving the repository a ⭐.
 
 Testing, feedback and reports from different ME7.5 software versions are welcome.
 
-Thank you for your support and happy tuning! 🚗💨
 
----
+<h2 align="center">❤️ Want to say thank you?</h2>
 
-\<h2 align="center">❤️ Want to say thank you?\</h2>
+<p align="center">
+If this project helped you and you would like to show your appreciation,<br>
+<strong>there is no need to support me financially.</strong>
+</p>
 
-\<p align="center"> If this project helped you and you would like to show your appreciation,\<br> \<strong>there is no need to support me financially.\</strong> \</p>
-
-\<p align="center">
-Instead, if you are willing and able, please consider supporting organizations\<br>
+<p align="center">
+Instead, if you are willing and able, please consider supporting organizations<br>
 that help children and people fighting serious illnesses.
-\</p>
+</p>
 
-\<table align="center">
-\<tr>
-\<td align="center">
+<table align="center">
+<tr>
+<td align="center">
 
-\<a href="[https://www.siepomaga.pl/](https://www.siepomaga.pl/)">
-\<img src="[https://img.shields.io/badge/SUPPORT-SIEPOMAGA.PL-ff4f81?style=for-the-badge](https://img.shields.io/badge/SUPPORT-SIEPOMAGA.PL-ff4f81?style=for-the-badge)" alt="Support Siepomaga.pl">
-\</a>
+<a href="https://www.siepomaga.pl/">
+<img src="https://img.shields.io/badge/SUPPORT-SIEPOMAGA.PL-ff4f81?style=for-the-badge" alt="Support Siepomaga.pl">
+</a>
 
-\</td>
-\<td align="center">
+</td>
+<td align="center">
 
-\<a href="[https://cancerfighters.pl/](https://cancerfighters.pl/)">
-\<img src="[https://img.shields.io/badge/SUPPORT-CANCER%20FIGHTERS-e30613?style=for-the-badge](https://img.shields.io/badge/SUPPORT-CANCER%20FIGHTERS-e30613?style=for-the-badge)" alt="Support Cancer Fighters">
-\</a>
+<a href="https://cancerfighters.pl/">
+<img src="https://img.shields.io/badge/SUPPORT-CANCER%20FIGHTERS-e30613?style=for-the-badge" alt="Support Cancer Fighters">
+</a>
 
-\</td>
-\</tr>
-\</table>
+</td>
+</tr>
+</table>
 
-\<p align="center">
-\<strong>Thank you for using my project. ❤️\</strong>\<br>\<br>
-If it helped you, consider helping someone who truly needs it.\<br>
+<p align="center">
+<strong>Thank you for using my project. ❤️</strong><br><br>
+If it helped you, consider helping someone who truly needs it.<br>
 Even a small contribution can make a meaningful difference.
-\</p>
+</p>
 
 ---
-
