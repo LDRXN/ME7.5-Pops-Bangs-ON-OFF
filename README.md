@@ -2,14 +2,14 @@
 
 ### Bosch ME7.5 Pops & Bangs Runtime Map Switcher — By LDRXN
 
-> 🔥 Switchable Pops & Bangs for Bosch ME7.5  
-> 🔘 Four selectable activation methods  
-> 🎚️ Three intensity profiles  
-> 🗺️ Dynamic Map Detection  
-> 🔄 Runtime Map Switching  
-> 🧠 Original Maps Preserved in switched modes  
-> 📊 Automatic XDF Export  
-> 🐧 Linux & 🪟 Windows  
+> 🔥 Switchable Pops & Bangs for Bosch ME7.5
+> 🔘 Four selectable activation methods
+> 🎚️ Three intensity profiles
+> 🗺️ Dynamic Map Detection
+> 🔄 Runtime Map Switching
+> 🧠 Original Maps Preserved in switched modes
+> 📊 Automatic XDF Export
+> 🐧 Linux & 🪟 Windows
 
 ---
 
@@ -61,12 +61,12 @@ The original input BIN file is **never overwritten**.
 
 The runtime selector currently handles four calibration maps:
 
-| Map | Function | Dimensions |
-|---|---|---|
-| **KFZWMN** | Minimum ignition angle | 12 × 16 |
-| **KFNWEGM** | Overrun fuel cut engagement RPM | 8 × 5 |
-| **KFTVSA** | Overrun fuel cut delay | 8 × 5 |
-| **KFTVSAKAT** | Catalyst-related overrun fuel cut delay | 4 × 8 |
+| Map           | Function                                | Dimensions |
+| ------------- | --------------------------------------- | ---------- |
+| **KFZWMN**    | Minimum ignition angle                  | 12 × 16    |
+| **KFNWEGM**   | Overrun fuel cut engagement RPM         | 8 × 5      |
+| **KFTVSA**    | Overrun fuel cut delay                  | 8 × 5      |
+| **KFTVSAKAT** | Catalyst-related overrun fuel cut delay | 4 × 8      |
 
 In switched activation modes, each map is copied into a separate P&B bank before modification.
 
@@ -88,11 +88,11 @@ Select Pops & Bangs profile:
 Choice:
 ```
 
-| Profile | Description |
-|---|---|
-| LOW | Lower intensity calibration |
-| MEDIUM | Intermediate intensity calibration |
-| HIGH | More aggressive calibration |
+| Profile | Description                        |
+| ------- | ---------------------------------- |
+| LOW     | Lower intensity calibration        |
+| MEDIUM  | Intermediate intensity calibration |
+| HIGH    | More aggressive calibration        |
 
 This allows the desired Pops & Bangs intensity to be selected during patching.
 
@@ -234,12 +234,12 @@ Actual signal behavior must be verified using live ECU logging before relying on
 
 # 📋 Activation Overview
 
-| Activation | ECU Variable | OFF | ON |
-|---|---|---|---|
-| Always Active | Not required | — | Pops & Bangs |
-| Rear Window Heater | B_sksc | Original | Pops & Bangs |
-| Cruise Main Switch | S_fgrhs | Original | Pops & Bangs |
-| A/C Compressor Enable | B_koe | Original | Pops & Bangs |
+| Activation            | ECU Variable | OFF      | ON           |
+| --------------------- | ------------ | -------- | ------------ |
+| Always Active         | Not required | —        | Pops & Bangs |
+| Rear Window Heater    | B_sksc       | Original | Pops & Bangs |
+| Cruise Main Switch    | S_fgrhs      | Original | Pops & Bangs |
+| A/C Compressor Enable | B_koe        | Original | Pops & Bangs |
 
 All switched activation methods are **level-sensitive**.
 
@@ -397,12 +397,12 @@ Wine is required only for automatic checksum correction using `me7sum.exe`.
 
 The program supports direct profile and activation configuration.
 
-| Argument | Available options |
-|---|---|
-| `--ecu` | Path to matching ECU definition |
-| `-p` / `--profile` | low, medium, high |
-| `-a` / `--activation` | always, rear, cruise, ac |
-| `--help` | Display available arguments |
+| Argument              | Available options               |
+| --------------------- | ------------------------------- |
+| `--ecu`               | Path to matching ECU definition |
+| `-p` / `--profile`    | low, medium, high               |
+| `-a` / `--activation` | always, rear, cruise, ac        |
+| `--help`              | Display available arguments     |
 
 ## Always Active
 
@@ -624,8 +624,8 @@ Compatibility with every ME7.5 software version is **not guaranteed**.
 
 The intended engine variants are:
 
-| Engine | Power | ECU |
-|---|---:|---|
+| Engine   |  Power | ECU         |
+| -------- | -----: | ----------- |
 | 1.8T 20V | 150 HP | Bosch ME7.5 |
 | 1.8T 20V | 180 HP | Bosch ME7.5 |
 | 1.8T 20V | 210 HP | Bosch ME7.5 |
@@ -735,41 +735,39 @@ Thank you for your support and happy tuning! 🚗💨
 
 ---
 
-<h2 align="center">❤️ Want to say thank you?</h2>
+\<h2 align="center">❤️ Want to say thank you?\</h2>
 
-<p align="center">
-If this project helped you and you would like to show your appreciation,<br>
-<strong>there is no need to support me financially.</strong>
-</p>
+\<p align="center"> If this project helped you and you would like to show your appreciation,\<br> \<strong>there is no need to support me financially.\</strong> \</p>
 
-<p align="center">
-Instead, if you are willing and able, please consider supporting organizations<br>
+\<p align="center">
+Instead, if you are willing and able, please consider supporting organizations\<br>
 that help children and people fighting serious illnesses.
-</p>
+\</p>
 
-<table align="center">
-<tr>
-<td align="center">
+\<table align="center">
+\<tr>
+\<td align="center">
 
-<a href="https://www.siepomaga.pl/">
-<img src="https://img.shields.io/badge/SUPPORT-SIEPOMAGA.PL-ff4f81?style=for-the-badge" alt="Support Siepomaga.pl">
-</a>
+\<a href="[https://www.siepomaga.pl/](https://www.siepomaga.pl/)">
+\<img src="[https://img.shields.io/badge/SUPPORT-SIEPOMAGA.PL-ff4f81?style=for-the-badge](https://img.shields.io/badge/SUPPORT-SIEPOMAGA.PL-ff4f81?style=for-the-badge)" alt="Support Siepomaga.pl">
+\</a>
 
-</td>
-<td align="center">
+\</td>
+\<td align="center">
 
-<a href="https://cancerfighters.pl/">
-<img src="https://img.shields.io/badge/SUPPORT-CANCER%20FIGHTERS-e30613?style=for-the-badge" alt="Support Cancer Fighters">
-</a>
+\<a href="[https://cancerfighters.pl/](https://cancerfighters.pl/)">
+\<img src="[https://img.shields.io/badge/SUPPORT-CANCER%20FIGHTERS-e30613?style=for-the-badge](https://img.shields.io/badge/SUPPORT-CANCER%20FIGHTERS-e30613?style=for-the-badge)" alt="Support Cancer Fighters">
+\</a>
 
-</td>
-</tr>
-</table>
+\</td>
+\</tr>
+\</table>
 
-<p align="center">
-<strong>Thank you for using my project. ❤️</strong><br><br>
-If it helped you, consider helping someone who truly needs it.<br>
+\<p align="center">
+\<strong>Thank you for using my project. ❤️\</strong>\<br>\<br>
+If it helped you, consider helping someone who truly needs it.\<br>
 Even a small contribution can make a meaningful difference.
-</p>
+\</p>
 
 ---
+
