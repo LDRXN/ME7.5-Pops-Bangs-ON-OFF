@@ -13,6 +13,20 @@
 
 ---
 
+# 🚗 Supported ECUs ONLY!!!
+
+The current version has been tested on the following **Bosch ME7.5 1MB** software variants:
+
+- 1.8T 20V 150HP
+- 1.8T 20V 180HP
+- 1.8T 20V 210HP
+- 1.8T 20V 225HP
+
+Support for additional ME7.5 variants is continuously being expanded.
+
+---
+
+
 # 📖 About
 
 **ME7.5 Pops & Bangs ON/OFF** is an open-source experimental tuning tool for Bosch ME7.5 ECUs.
