@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""ME7.5 Pops & Bangs with dynamic switch inputs (v1.6).
+"""ME7.5 Pops & Bangs with dynamic switch inputs (v1.9).
 
 Existing profile/menu/CLI choices remain available. Activation menu:
   1 / always: apply the existing profile directly, as before.
-  2 / rear:   B_sksc from the matching .ecu.
+  2 / rear:   B_sksc from the matching .ecu (rear heater status via Clima1 CAN).
   3 / cruise: S_fgrhs, the MAIN cruise switch, not active speed regulation.
+  4 / ac:     B_koe, A/C compressor enable condition (not direct A/C button).
 
 Examples:
-  python Pops_rearwindow.py input.bin --ecu input.ecu -p low -a cruise
-  python Pops_rearwindow.py input.bin --ecu input.ecu -p low -a rear
+  python Pops_rearwindow_fixed_v1.8_AC.py input.bin --ecu input.ecu -p low -a cruise
+  python Pops_rearwindow_fixed_v1.8_AC.py input.bin --ecu input.ecu -p low -a rear
+  python Pops_rearwindow_fixed_v1.8_AC.py input.bin --ecu input.ecu -p low -a ac
 
 All selected inputs are level-sensitive: bit clear -> original maps,
 bit set -> existing Pops profile in copied maps. There is no toggle counter.
-Rear/cruise signal addresses and masks are read from the matching .ecu.
+Input addresses and masks are read from the matching .ecu.
+The rear mode requires a valid Clima1 CAN rear-heater signal at the ECU;
+Golf Mk4 and similar variants without that CAN signal will not switch.
+B_koe indicates a compressor-enable condition, not the physical A/C switch;
+actual operation must be verified with live ECU logging.
 
 Map/axis references and supported Bosch lookup instruction sequences are
 validated from the BIN. Unsupported/ambiguous variants abort. This is not
@@ -31,7 +37,7 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 APP_NAME = "ME7.5 1.8T Pops & Bangs Switch"
-APP_VERSION = "1.6-rear-cruise"
+APP_VERSION = "1.9-split-bank"
 EXPECTED_SIZE = 1024 * 1024
 ALIGNMENT = 0x10
 PREFERRED_CAL_START = 0xC0000
@@ -101,12 +107,40 @@ PROFILES = {
 }
 ACTIVATIONS = {
     "always": "ALWAYS ACTIVE",
-    "rear": "REAR WINDOW HEATER",
+    "rear": "REAR WINDOW HEATER (CAN CLIMA1)",
     "cruise": "CRUISE MAIN SWITCH",
+    "ac": "A/C COMPRESSOR ENABLE CONDITION (B_koe)",
 }
 # Symbol names describe the input; addresses and masks come ONLY from .ecu.
-TRIGGER_NAMES = {"rear": ("b_sksc",), "cruise": ("s_fgrhs",)}
-TRIGGER_ALIASES = {"rear": (), "cruise": ("mainswitchcruisecontrol",)}
+TRIGGER_NAMES = {
+    "rear": ("b_sksc",),
+    "cruise": ("s_fgrhs",),
+    "ac": ("b_koe",),
+}
+TRIGGER_ALIASES = {
+    "rear": (),
+    "cruise": ("mainswitchcruisecontrol",),
+    "ac": (),
+}
+
+# Compatibility notes are deliberately shown for interactive and CLI selection.
+ACTIVATION_NOTICES = {
+    "rear": (
+        "REAR WINDOW is CAN-only: B_sksc is derived from Clima1 CAN status. "
+        "Golf Mk4 and similar vehicles WITHOUT rear-window status sent to ECU "
+        "via CAN cannot use this activation; the heater button alone is insufficient."
+    ),
+    "ac": (
+        "A/C uses B_koe (ECU compressor-enable condition), NOT the physical "
+        "A/C button state. The flag may change when ECU inhibits the compressor; "
+        "verify its behavior in live ECU logging before relying on this mode."
+    ),
+}
+
+def show_activation_notice(activation:str):
+    notice=ACTIVATION_NOTICES.get(activation)
+    if notice:
+        warn(notice)
 KFNWEGM_PATTERN_1 = bytes([128] * 30 + [26])
 KFNWEGM_PATTERN_2 = bytes([
     128,128,126,125,124,123,145,141,
@@ -214,14 +248,6 @@ def try_resolve_ecu_for_ident(inp:Path, explicit:Path|None):
         return exact.resolve()
     cands = sorted(inp.parent.glob("*.ecu"))
     return cands[0].resolve() if len(cands)==1 else None
-
-def contiguous_ff_available(data:bytes|bytearray, start:int) -> int:
-    n=0
-    for i in range(start, len(data)):
-        if data[i] != 0xFF:
-            break
-        n += 1
-    return n
 
 def resolve_ecu(bin_path:Path, explicit:Path|None)->Path:
     if explicit:
@@ -333,11 +359,22 @@ def find_ff_hole(data:bytes|bytearray,size:int,start:int,end=None,alignment=ALIG
         if a+size<=end:return a
     return None
 
-def build_bank(data:bytearray, maps:dict[str,int]):
-    """Keep near Z and its complete copy inside the original 16 KiB page."""
+def _unreserved_ff(data, size, start, end, protected):
+    """Find an aligned FF interval after excluding all reserved half-open ranges."""
+    for lo, hi in sorted(protected):
+        if hi <= start:
+            continue
+        if lo >= end:
+            break
+        if start + size <= lo:
+            found = find_ff_hole(data, size, start, lo)
+            if found is not None:
+                return found
+        start = max(start, hi)
+    return find_ff_hole(data, size, start, end) if start + size <= end else None
+
+def _stock_map_ranges(data, maps):
     metadata=_locate_xdf_metadata(bytes(data),maps)
-    total=sum(MAP_SIZES.values())
-    page=maps['KFZWMN'] & ~0x3FFF
     protected=[]
     for name,source in maps.items():
         size=MAP_SIZES[name]
@@ -347,26 +384,36 @@ def build_bank(data:bytearray, maps:dict[str,int]):
         for axis in ('x','y'):
             address,count,*_=metadata[name][axis]
             protected.append((address-2,address+count))
-    pos=page;base=None
-    while pos+total<=page+0x4000:
-        found=find_ff_hole(data,total,pos,page+0x4000,alignment=ALIGNMENT)
-        if found is None:
-            break
-        overlaps=[b for a,b in protected if found<b and a<found+total]
-        if not overlaps:
-            base=found;break
-        pos=align_up(max(overlaps))
-    if base is None:
-        raise PBError(f'No {total}-byte unreserved FF hole in KFZWMN DPP page 0x{page:06X}..0x{page+0x3FFF:06X}')
-    dest={};cur=base
-    payloads={n:bytes(data[a:a+MAP_SIZES[n]]) for n,a in maps.items()}
-    for name in ('KFZWMN','KFNWEGM','KFTVSA','KFTVSAKAT'):
-        dest[name]=cur;src=payloads[name]
-        data[cur:cur+len(src)]=src
-        if bytes(data[cur:cur+len(src)])!=src:
+    return protected
+
+def build_bank(data:bytearray, maps:dict[str,int]):
+    """Prefer the original contiguous layout; otherwise use each map's own DPP page."""
+    protected = _stock_map_ranges(data, maps)
+    total = sum(MAP_SIZES.values())
+    page = maps['KFZWMN'] & ~0x3FFF
+    cursor = _unreserved_ff(data, total, page, page + 0x4000, protected)
+    dest = {}
+    for name, size in MAP_SIZES.items():
+        if cursor is not None:
+            dest[name] = cursor
+            cursor += size
+        else:
+            page = maps[name] & ~0x3FFF
+            pos = _unreserved_ff(data, size, page, page + 0x4000, protected)
+            if pos is None:
+                raise PBError(f'{name}: no unreserved {size}-byte FF hole in DPP page '
+                              f'0x{page:06X}..0x{page+0x3FFF:06X} (alignment {ALIGNMENT}).')
+            dest[name] = pos
+            protected.append((pos, pos + size))
+
+    # Finish planning before writing. Copied 0xFF cells still occupy space.
+    for name, pos in dest.items():
+        size = MAP_SIZES[name]
+        src = bytes(data[maps[name]:maps[name]+size])
+        data[pos:pos+size] = src
+        if data[pos:pos+size] != src:
             raise PBError(f'{name}: copy verification failed')
-        cur+=len(src)
-    return dest,base,total
+    return dest, dest['KFZWMN'], total
 
 def patch_maps(data:bytearray, p:Profile, addr:dict[str,int]):
     changed=0
@@ -515,30 +562,35 @@ def _logical_near(addr:int)->int:
     return addr-0x10000
 
 def _build_kfzwmn_wrapper(trigger:EcuEntry, ori:int, pb:int)->bytes:
-    # Stock instruction at the hook is MOV R4,#logical_Z. Wrapper reproduces it.
+    # The stock hook is only MOV R4,#logical_Z, so incoming PSW flags must be
+    # preserved exactly.  The working MultiMap selector does the same thing.
     page=ori & ~0x3FFF
     if any((address & ~0x3FFF)!=page for address in (ori+191,pb,pb+191)):
         raise PBError("KFZWMN P&B copy must fit in the original 16 KiB DPP page")
     a=_C167Builder()
+    a.emit(0xEC,0x88)  # PUSH PSW
     _emit_trigger_test(a,trigger,"pb")
+    a.emit(0xFC,0x88)  # POP PSW
     _emit_mov_imm(a,R4,_logical_near(ori))
     _emit_rets(a)
     a.label("pb")
+    a.emit(0xFC,0x88)  # POP PSW
     _emit_mov_imm(a,R4,_logical_near(pb))
     _emit_rets(a)
     return _pad16(a.finish())
 
 def _build_lookup_wrapper(trigger:EcuEntry, pb:int, stock_call:bytes)->bytes:
-    # Same selector contract used by the working MultiMap implementation:
-    # OFF -> preserve the stock, already-prepared R12/R13 and execute stock CALLS.
-    # ON  -> replace only R12/R13 with the copied P&B Z pointer, leaving all
-    #        other live interpolation inputs untouched, then execute the SAME
-    #        Bosch lookup CALLS.
+    # Preserve the caller flags while testing B_sksc.  OFF keeps the stock
+    # R12/R13 prepared by Bosch code; ON replaces only the Z pointer and then
+    # executes the very same stock lookup CALLS.
     a=_C167Builder()
+    a.emit(0xEC,0x88)  # PUSH PSW
     _emit_trigger_test(a,trigger,"pb")
+    a.emit(0xFC,0x88)  # POP PSW
     _emit_call_raw(a,stock_call)
     _emit_rets(a)
     a.label("pb")
+    a.emit(0xFC,0x88)  # POP PSW
     _,dpp,op=_flash_operand(pb)
     _emit_mov_imm(a,R12,op)
     _emit_mov_imm(a,R13,dpp)
@@ -590,10 +642,10 @@ def _locate_lookup_call(binary:bytes,z:int,name:str):
         raise PBError(f'{name}: expected 1 complete lookup setup, found {len(hits)}')
     return hits[0]
 
-def _find_code_cave(data:bytes|bytearray,size:int):
+def _find_code_cave(data:bytes|bytearray,size:int,protected=()):
     # Each wrapper must fit within one 64 KiB instruction segment.
     for start in (0xB0000,0xA0000,0xC0000,0xD0000,0xE0000,0xF0000):
-        p=find_ff_hole(data,size,start,start+0x10000,alignment=16)
+        p=_unreserved_ff(data,size,start,start+0x10000,protected)
         if p is not None:
             return p
     raise PBError(f"No FF code cave large enough for {size} bytes")
@@ -611,7 +663,9 @@ def install_runtime_selector(data:bytearray,maps:dict[str,int],copy:dict[str,int
         wrappers[n]=_build_lookup_wrapper(trigger,copy[n],sites[n][2])
 
     total=sum(len(wrappers[n]) for n in ("KFZWMN","KFNWEGM","KFTVSA","KFTVSAKAT"))
-    cave=_find_code_cave(data,total)
+    protected = _stock_map_ranges(data, maps)
+    protected.extend((pos, pos + MAP_SIZES[n]) for n, pos in copy.items())
+    cave=_find_code_cave(data,total,protected)
     expected_hooks=[(kf_hook,kf_orig)]+[(cp,stock) for _,cp,stock in sites.values()]
     positions=sorted(p for p,_ in expected_hooks)
     if any(b<a+4 for a,b in zip(positions,positions[1:])):
@@ -853,12 +907,14 @@ def choose_activation():
     print("Select activation method:")
     print()
     print("  [1] Always Active")
-    print("  [2] Rear Window Heater")
+    print("  [2] Rear Window Heater (CAN Clima1 ONLY)")
+    print("      WARNING: Golf Mk4/similar WITHOUT rear heater CAN status: NOT WORKING")
     print("  [3] Cruise Main Switch ON/OFF")
+    print("  [4] A/C - B_koe (compressor enable condition, NOT direct button)")
     print()
     while True:
         choice = input("Choice: ").strip()
-        a = {"1":"always", "2":"rear", "3":"cruise"}.get(choice)
+        a = {"1":"always", "2":"rear", "3":"cruise", "4":"ac"}.get(choice)
         if a:
             label = ACTIVATIONS[a]
             print()
@@ -954,7 +1010,7 @@ def main():
     ap.add_argument("--ecu",type=Path)
     ap.add_argument("-p","--profile",choices=PROFILES)
     ap.add_argument("-a","--activation",choices=tuple(ACTIVATIONS),
-                    help="always, rear heater or cruise main ON/OFF")
+                    help="always, rear (CAN Clima1 only), cruise (main switch), ac (B_koe)")
     ap.add_argument("--debug", action="store_true")
     ap.add_argument("--dev-bank-only", action="store_true")
     args=ap.parse_args()
@@ -994,6 +1050,7 @@ def main():
     act_short=ACTIVATIONS[activation]
     if args.activation:
         ok(f"Activation selected: {act_short}")
+    show_activation_notice(activation)
 
     section("MAP DETECTION")
     maps,kfc,alg=detect_maps(original)
@@ -1018,21 +1075,15 @@ def main():
     data=bytearray(original)
     copy=None
     changed=0
-    base=None
-    total=0
 
     if activation!="always":
         section("FREE SPACE SEARCH")
         ok("Searching for safe free flash area...")
-        copy,base,total=build_bank(data,maps)
-        available=contiguous_ff_available(original,base)
-        ok("Free area found.")
-        print()
-        print(f"       Start          : 0x{base:06X}")
-        print(f"       End            : 0x{base+available-1:06X}")
-        print(f"       Available      : {available} bytes")
-        print()
-        ok("FF area found; detected source maps and axes excluded.")
+        copy,_,total=build_bank(data,maps)
+        ok(f"Allocated {total} bytes for map copies; source maps and axes excluded.")
+        for n, start in copy.items():
+            end = start + MAP_SIZES[n] - 1
+            print(f"       {n:<10} 0x{start:06X}..0x{end:06X} ({MAP_SIZES[n]} bytes)")
 
         section("MAP BANK CREATION")
         for n in ("KFZWMN","KFNWEGM","KFTVSA","KFTVSAKAT"):
@@ -1084,13 +1135,19 @@ def main():
         print("              │")
         print("              └──> POPS & BANGS ACTIVE")
     else:
-        can_source=("Clima1" if trigger.name=="b_sksc" else "Resolved .ecu input")
+        signal_source={
+            "rear": "Clima1 CAN (rear-window heater status)",
+            "cruise": "Cruise main switch (resolved .ecu input)",
+            "ac": "ECU compressor enable condition (B_koe)",
+        }[activation]
         print(f"Activation      : {act_short}")
         print(f"Variable        : {trigger.name}")
         print(f"RAM address     : 0x{trigger.address:06X}")
         print(f"Data size       : {trigger.size*8}-bit")
         print(f"Bit mask        : 0x{trigger.mask:04X}")
-        print(f"Signal source   : {can_source}")
+        print(f"Signal source   : {signal_source}")
+        if activation in ACTIVATION_NOTICES:
+            print(f"Compatibility   : {ACTIVATION_NOTICES[activation]}")
         print()
         print("Runtime condition:")
         print()
@@ -1222,6 +1279,8 @@ def main():
         lines += [f"{n} P&B: 0x{copy[n]:06X} source=0x{maps[n]:06X}" for n in copy]
     if trigger:
         lines += [f"Trigger: {trigger.name} RAM=0x{trigger.address:06X} mask=0x{trigger.mask:04X} size={trigger.size}"]
+    if activation in ACTIVATION_NOTICES:
+        lines += [f"Compatibility note: {ACTIVATION_NOTICES[activation]}"]
     if runtime_info:
         for n in ("KFZWMN","KFNWEGM","KFTVSA","KFTVSAKAT"):
             lines += [f"{n} hook: 0x{runtime_info['hooks'][n]:06X} wrapper=0x{runtime_info['caves'][n]:06X} size={runtime_info['wrapper_sizes'][n]}"]
